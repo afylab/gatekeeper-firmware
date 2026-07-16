@@ -1,5 +1,5 @@
 #include "Peripherals/ADC/ADCController.h"
-
+// #include "C:\Users\Alex Russano\OneDrive\Documents\PlatformIO\Projects\SQUID feedback\gatekeeper-firmware\m7\src\Config.h"
 #include <array>
 #include <utility>
 
@@ -574,6 +574,7 @@ void startContinuousConversion(int ch) {
   comms[b].transferADC(setup, 2);
   selectContinuousConversionChannel(ch);
 }
+
 
 void selectContinuousConversionChannel(int ch) {
   int b = boardForChannel(ch);
