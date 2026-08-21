@@ -58,10 +58,24 @@ class UploadEnv:
 
 
 def load_upload_persistence():
-    helper_path = ROOT_DIR / "firmware_uploader" / "gatekeeper_upload.py"
+    helper_path = ROOT_DIR / "platformio_tools" / "upload_persistence.py"
     spec = importlib.util.spec_from_file_location(
-        "gatekeeper_upload", helper_path
+        "upload_persistence", helper_path
     )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_post_flash_health_checks():
+    module_path = ROOT_DIR / "firmware_uploader" / "post_flash_health_checks.py"
+    spec = importlib.util.spec_from_file_location(
+        "post_flash_health_checks", module_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Could not load post-flash health checks from {module_path}"
+        )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -214,25 +228,18 @@ def verify_basic_firmware(persistence, upload_env, expected_serial_number):
     ready_port = persistence.wait_for_device_ready(
         upload_env, expected_serial_number=expected_serial_number
     )
+    health_checks = load_post_flash_health_checks()
     with persistence.open_command_port(ready_port) as ser:
-        nop = persistence.send_command(ser, "NOP")
-        ready = persistence.send_command(ser, "*RDY?")
-        environment = persistence.send_command(ser, "GET_ENVIRONMENT")
-        serial_number = persistence.send_command(ser, "SERIAL_NUMBER")
-
-    if nop != "NOP":
-        raise RuntimeError(f"NOP check failed after upload: {nop}")
-    if ready != "READY":
-        raise RuntimeError(f"READY check failed after upload: {ready}")
-    if expected_serial_number and serial_number != expected_serial_number:
-        raise RuntimeError(
-            "Serial number changed across upload: "
-            f"expected {expected_serial_number}, got {serial_number}"
+        results = health_checks.run_post_flash_health_checks(
+            lambda command: persistence.send_command(ser, command),
+            expected_serial_number=expected_serial_number,
         )
 
     log(
-        "Basic firmware verification passed "
-        f"on {ready_port} (env={environment}, serial={serial_number})."
+        "Post-flash health checks passed "
+        f"on {ready_port} (env={results['environment']}, "
+        f"serial={results['serial_number']}, ADC revisions="
+        f"{results['adc_revisions']})."
     )
     return ready_port
 
@@ -401,7 +408,8 @@ def main():
     )
 
     if args.no_restore:
-        log("USB bundle upload complete.")
+        verify_basic_firmware(persistence, upload_env, serial_number)
+        log("USB bundle upload and basic verification complete; calibration was not restored.")
         return
 
     if state.get("skip"):
@@ -415,7 +423,8 @@ def main():
     log(f"Restoring calibration on {ready_port}...")
     persistence.restore_calibration(ready_port, state)
     persistence.verify_calibration(ready_port, state)
-    log("USB bundle upload, calibration restore, and verification complete.")
+    verify_basic_firmware(persistence, upload_env, state["serial_number"])
+    log("USB bundle upload, calibration restore, and health checks complete.")
 
 
 if __name__ == "__main__":

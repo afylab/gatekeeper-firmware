@@ -1,11 +1,9 @@
 import json
+import math
 import re
-import signal
 import shutil
 import subprocess
-import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,8 +16,10 @@ SERIAL_TIMEOUT_S = 2
 ARDUINO_GIGA_DFU_DEVICE_ID = "2341:0366"
 M7_ADDRESS = "0x08040000"
 M4_ADDRESS = "0x08100000"
-M7_READ_ADDRESS = f"{M7_ADDRESS}:"
-M4_READ_ADDRESS = f"{M4_ADDRESS}:"
+M7_FLASH_SIZE = 0x000C0000
+M4_FLASH_SIZE = 0x00100000
+M7_READ_ADDRESS = f"{M7_ADDRESS}:0x{M7_FLASH_SIZE:08X}"
+M4_READ_ADDRESS = f"{M4_ADDRESS}:0x{M4_FLASH_SIZE:08X}"
 M7_LEAVE_ADDRESS = f"{M7_ADDRESS}:leave"
 M4_LEAVE_ADDRESS = f"{M4_ADDRESS}:leave"
 DFU_AUTO_WAIT_S = 8
@@ -27,9 +27,6 @@ DFU_MANUAL_WAIT_S = 60
 READY_RETRY_COUNT = 60
 READY_RETRY_DELAY_S = 0.5
 CALIBRATION_WRITE_DELAY_S = 0.05
-CALIBRATION_DOWNLOAD_TIMEOUT_S = 10
-CALIBRATION_UPLOAD_TIMEOUT_S = 10
-CALIBRATION_VERIFY_TIMEOUT_S = 10
 FLOAT_VERIFY_ABS_TOL = 1e-6
 CHANNELS_PER_DAC_BOARD = 4
 CHANNELS_PER_ADC_BOARD = 4
@@ -38,23 +35,18 @@ ADC_BOARD_COUNT = 2
 DAC_CHANNEL_COUNT = DAC_BOARD_COUNT * CHANNELS_PER_DAC_BOARD
 ADC_CHANNEL_COUNT = ADC_BOARD_COUNT * CHANNELS_PER_ADC_BOARD
 SUPPORTED_ENVIRONMENT = "GATEKEEPER"
-SERIAL_PATTERN = re.compile(r"DA_\d{4}_.{3}$")
+SERIAL_PATTERN = re.compile(r"DA_\d{4}_[A-Za-z0-9_]{3}$")
+SERIAL_SUFFIX_PATTERN = re.compile(r"[A-Za-z0-9_]{1,3}$")
 NO_CALIBRATION_UPLOAD_SERIAL_PATTERN = re.compile(r"DA_\d{4}____$")
 SERIAL_MARKER = b"__SERIAL_NUMBER__"
 SERIAL_FIELD_LENGTH = 12
 DEFAULT_SERIAL_SUFFIX = "ABC"
-DEFAULT_CALIBRATION_BACKUP_DIR_NAME = "calibration_backups"
 DEFAULT_CALIBRATION_PATH = Path("calibration_data.json")
 POST_FLASH_PORT_RETRY_COUNT = 30
 
-M4_ENVIRONMENTS = {
-    "gatekeeper_m4_usb_gateway",
-    "gatekeeper_m4_usb_gateway_stlink",
-}
-
 
 def log(message):
-    print(f"[upload-persistence] {message}")
+    print(f"[firmware-uploader] {message}")
 
 
 def find_executable(*names):
@@ -81,8 +73,12 @@ def find_dfu_util():
         / "dfu-util",
     ]
     for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
+        platform_candidates = [candidate]
+        if candidate.suffix.lower() != ".exe":
+            platform_candidates.append(candidate.with_suffix(".exe"))
+        for platform_candidate in platform_candidates:
+            if platform_candidate.is_file():
+                return str(platform_candidate)
     return None
 
 
@@ -162,70 +158,6 @@ def dfu_upload(dfu_util, address, output_path, log_func=log):
     subprocess.run(command, check=True)
 
 
-class CalibrationOperationTimeout(RuntimeError):
-    pass
-
-
-@contextmanager
-def operation_timeout(seconds, operation_name):
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def handle_timeout(_signum, _frame):
-        raise CalibrationOperationTimeout(
-            f"Timed out {operation_name} after {seconds} seconds."
-        )
-
-    previous_handler = signal.getsignal(signal.SIGALRM)
-    signal.signal(signal.SIGALRM, handle_timeout)
-    previous_timer = signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer[0] > 0:
-            signal.setitimer(signal.ITIMER_REAL, previous_timer[0], previous_timer[1])
-
-
-def get_state_path(env):
-    return Path(env.subst("$BUILD_DIR")) / "upload_state.json"
-
-
-def get_binary_path(env):
-    return Path(env.subst("$BUILD_DIR")) / f"{env.subst('${PROGNAME}')}.bin"
-
-
-def get_project_root(env):
-    return Path(env.subst("$PROJECT_DIR")).parent
-
-
-def get_calibration_backup_dir(env):
-    configured = env.get("CALIBRATION_BACKUP_DIR")
-    if configured:
-        return Path(env.subst(configured)).expanduser()
-    return get_project_root(env) / DEFAULT_CALIBRATION_BACKUP_DIR_NAME
-
-
-def get_calibration_backup_path(env, state):
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    serial_number = state["serial_number"].replace("/", "_")
-    backup_dir = get_calibration_backup_dir(env)
-    backup_path = backup_dir / f"calibration_{serial_number}_{timestamp}.json"
-    if not backup_path.exists():
-        return backup_path
-
-    index = 2
-    while True:
-        candidate = (
-            backup_dir / f"calibration_{serial_number}_{timestamp}_{index}.json"
-        )
-        if not candidate.exists():
-            return candidate
-        index += 1
-
-
 def current_serial_prefix():
     return f"DA_{datetime.now().year}"
 
@@ -241,13 +173,17 @@ def default_serial_with_current_year():
     return f"{current_serial_prefix()}_{DEFAULT_SERIAL_SUFFIX}"
 
 
+def serial_from_suffix(suffix):
+    if not SERIAL_SUFFIX_PATTERN.fullmatch(suffix or ""):
+        raise RuntimeError(
+            "Serial suffix must contain 1-3 ASCII letters, digits, or underscores."
+        )
+    return f"{current_serial_prefix()}_{suffix.zfill(3)}"
+
+
 KNOWN_GIGA_VIDS_PIDS = {
     (0x2341, 0x0266),
 }
-
-
-def is_m4_project(env):
-    return env.subst("$PIOENV") in M4_ENVIRONMENTS
 
 
 def parse_vid_pid_from_hwid(hwid):
@@ -274,40 +210,6 @@ def port_matches_serial(port, expected_serial_number):
         or expected_serial_number in (port.device or "")
         or expected_serial_number in (port.hwid or "")
     )
-
-
-def find_giga_port(env=None, expected_serial_number=None):
-    ports = list(serial.tools.list_ports.comports())
-    if env is not None:
-        upload_port = env.subst("$UPLOAD_PORT")
-        if upload_port and upload_port != "$UPLOAD_PORT":
-            existing = next((p for p in ports if p.device == upload_port), None)
-            if existing:
-                if is_giga_port(existing) and port_matches_serial(
-                    existing, expected_serial_number
-                ):
-                    log(f"Using configured upload port: {upload_port}")
-                    return upload_port
-                log(
-                    f"Configured upload port {upload_port} is present but not a recognized GIGA device; scanning actual ports"
-                )
-            else:
-                log(
-                    f"Configured upload port {upload_port} not present; scanning actual ports"
-                )
-
-    for port in ports:
-        if is_giga_port(port) and port_matches_serial(
-            port, expected_serial_number
-        ):
-            log(f"Found GIGA port {port.device} ({port.hwid})")
-            return port.device
-
-    log(
-        "No GIGA serial port found. "
-        f"Available ports: {[p.device for p in ports]}"
-    )
-    return None
 
 
 def list_giga_ports():
@@ -395,42 +297,6 @@ def wait_for_ready(ser):
     raise RuntimeError("Device never reported READY.")
 
 
-def wait_for_device_ready(env=None, port=None, expected_serial_number=None):
-    last_error = None
-    if port is not None and expected_serial_number is None:
-        log(f"Waiting for same port to become ready: {port}")
-        for _ in range(READY_RETRY_COUNT):
-            try:
-                with open_command_port(port) as ser:
-                    wait_for_ready(ser)
-                return port
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                time.sleep(READY_RETRY_DELAY_S)
-
-        raise RuntimeError(f"Device never became ready after upload: {last_error}")
-
-    for _ in range(READY_RETRY_COUNT):
-        current_port = find_giga_port(env, expected_serial_number)
-        if current_port is None and port is not None:
-            current_port = port
-        if current_port is None:
-            time.sleep(READY_RETRY_DELAY_S)
-            continue
-
-        try:
-            with open_command_port(current_port) as ser:
-                wait_for_ready(ser)
-            return current_port
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            time.sleep(READY_RETRY_DELAY_S)
-
-    if last_error is not None:
-        raise RuntimeError(f"Device never became ready after upload: {last_error}")
-    raise RuntimeError("Arduino GIGA not found after upload.")
-
-
 def wait_for_giga_port(expected_serial_number=None):
     for _ in range(POST_FLASH_PORT_RETRY_COUNT):
         ports = list_giga_ports()
@@ -450,22 +316,6 @@ def get_dac_channel_count_for_environment(environment):
     if environment != SUPPORTED_ENVIRONMENT:
         raise RuntimeError(f"Unsupported device environment '{environment}'.")
     return DAC_CHANNEL_COUNT
-
-
-def read_float_stream(ser, expected_count):
-    values = []
-    while len(values) < expected_count:
-        line = read_line(ser, timeout=SERIAL_TIMEOUT_S)
-        if not line:
-            continue
-        for token in line.split():
-            try:
-                values.append(float(token))
-            except ValueError as exc:
-                raise RuntimeError(f"Could not parse float response '{line}'.") from exc
-            if len(values) == expected_count:
-                break
-    return values
 
 
 def read_dac_float_stream(ser, active_dac_channel_count):
@@ -565,6 +415,8 @@ def make_calibration_state(
 
 
 def validate_calibration_state(state):
+    if not isinstance(state, dict):
+        raise RuntimeError("Calibration state must be a JSON object.")
     required_keys = {
         "schema_version",
         "saved_at",
@@ -586,45 +438,74 @@ def validate_calibration_state(state):
         raise RuntimeError(
             f"Unsupported calibration schema_version: {state['schema_version']}"
         )
-    if state["adc_channel_count"] != ADC_CHANNEL_COUNT:
+    if (
+        isinstance(state["adc_channel_count"], bool)
+        or not isinstance(state["adc_channel_count"], int)
+        or state["adc_channel_count"] != ADC_CHANNEL_COUNT
+    ):
         raise RuntimeError(
             f"Unsupported ADC channel count: {state['adc_channel_count']}"
         )
-    if len(state["dac_offsets"]) != state["dac_channel_count"]:
+    dac_channel_count = state["dac_channel_count"]
+    if (
+        isinstance(dac_channel_count, bool)
+        or not isinstance(dac_channel_count, int)
+        or not 1 <= dac_channel_count <= DAC_CHANNEL_COUNT
+    ):
+        raise RuntimeError(f"Unsupported DAC channel count: {dac_channel_count}")
+    if (
+        not isinstance(state["source_environment"], str)
+        or state["source_environment"] != SUPPORTED_ENVIRONMENT
+    ):
+        raise RuntimeError(
+            f"Unsupported source environment: {state['source_environment']}"
+        )
+    if not isinstance(state["serial_number"], str) or not SERIAL_PATTERN.fullmatch(
+        state["serial_number"]
+    ):
+        raise RuntimeError(f"Invalid calibration serial: {state['serial_number']}")
+    if not isinstance(state["dac_offsets"], list) or not isinstance(
+        state["dac_gains"], list
+    ):
+        raise RuntimeError("DAC calibration values must be lists.")
+    if len(state["dac_offsets"]) != dac_channel_count:
         raise RuntimeError("DAC offset count does not match dac_channel_count.")
-    if len(state["dac_gains"]) != state["dac_channel_count"]:
+    if len(state["dac_gains"]) != dac_channel_count:
         raise RuntimeError("DAC gain count does not match dac_channel_count.")
+    for label, values in (
+        ("DAC offset", state["dac_offsets"]),
+        ("DAC gain", state["dac_gains"]),
+    ):
+        for channel, value in enumerate(values):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise RuntimeError(f"{label} {channel} is not numeric.")
+            if not math.isfinite(value):
+                raise RuntimeError(f"{label} {channel} is not finite.")
+    for channel, gain in enumerate(state["dac_gains"]):
+        if abs(gain) < 1e-6:
+            raise RuntimeError(f"DAC gain {channel} is too close to zero.")
+    if not isinstance(state["adc_zero_scale"], list) or not isinstance(
+        state["adc_full_scale"], list
+    ):
+        raise RuntimeError("ADC calibration values must be lists.")
     if len(state["adc_zero_scale"]) != ADC_CHANNEL_COUNT:
         raise RuntimeError("ADC zero-scale count does not match adc_channel_count.")
     if len(state["adc_full_scale"]) != ADC_CHANNEL_COUNT:
         raise RuntimeError("ADC full-scale count does not match adc_channel_count.")
-
-
-def comparable_calibration_state(state):
-    comparable = dict(state)
-    comparable.pop("saved_at", None)
-    return comparable
-
-
-def remove_older_duplicate_calibration_files(backup_path, state):
-    backup_dir = backup_path.parent
-    if not backup_dir.exists():
-        return []
-
-    comparable_state = comparable_calibration_state(state)
-    removed_paths = []
-    for candidate in backup_dir.glob("*.json"):
-        if candidate == backup_path:
-            continue
-        try:
-            candidate_state = json.loads(candidate.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if comparable_calibration_state(candidate_state) != comparable_state:
-            continue
-        candidate.unlink()
-        removed_paths.append(candidate)
-    return removed_paths
+    for label, values, minimum in (
+        ("ADC zero scale", state["adc_zero_scale"], 0),
+        ("ADC full scale", state["adc_full_scale"], 1),
+    ):
+        for channel, value in enumerate(values):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= 0xFFFFFF
+            ):
+                raise RuntimeError(
+                    f"{label} {channel} must be an integer from "
+                    f"{minimum} to 16777215."
+                )
 
 
 def get_available_path(path):
@@ -660,20 +541,6 @@ def write_calibration_state_file(path, state):
     return path
 
 
-def write_calibration_backup_file(env, state):
-    backup_path = get_calibration_backup_path(env, state)
-    write_calibration_state_file(backup_path, state)
-
-    removed_paths = remove_older_duplicate_calibration_files(backup_path, state)
-    if removed_paths:
-        log(
-            "Removed older duplicate calibration backup(s): "
-            + ", ".join(str(path) for path in removed_paths)
-        )
-    log(f"Calibration backup saved to {backup_path}.")
-    return backup_path
-
-
 def write_adc_calibration_with_commands(ser, zero_cmd, full_cmd, state):
     for channel, value in enumerate(state["adc_zero_scale"]):
         send_command(ser, f"{zero_cmd},{channel},{value}")
@@ -685,6 +552,7 @@ def write_adc_calibration_with_commands(ser, zero_cmd, full_cmd, state):
 
 
 def restore_calibration(port, state):
+    validate_calibration_state(state)
     with open_command_port(port) as ser:
         wait_for_ready(ser)
 
@@ -694,29 +562,28 @@ def restore_calibration(port, state):
             send_command(ser, f"SET_OSG,{channel},{offset:.8f},{gain:.8f}")
             time.sleep(CALIBRATION_WRITE_DELAY_S)
 
-        try:
-            write_adc_calibration_with_commands(
-                ser,
-                "SET_SAVED_ZERO_SCALE_CAL",
-                "SET_SAVED_FULL_SCALE_CAL",
-                state,
-            )
-        except RuntimeError:
-            write_adc_calibration_with_commands(
-                ser,
-                "SET_ZERO_SCALE_CAL",
-                "SET_FULL_SCALE_CAL",
-                state,
-            )
+        # These commands update both the live ADC registers and the persisted
+        # calibration section. Writing only SET_SAVED_* leaves stale live
+        # calibration in place until the next device reboot.
+        write_adc_calibration_with_commands(
+            ser,
+            "SET_ZERO_SCALE_CAL",
+            "SET_FULL_SCALE_CAL",
+            state,
+        )
 
 
 def verify_calibration(port, state):
+    validate_calibration_state(state)
     with open_command_port(port) as ser:
         wait_for_ready(ser)
         actual_offsets, actual_gains = read_dac_calibration(
             ser, len(state["dac_offsets"])
         )
         actual_zero_scale, actual_full_scale = read_adc_calibration(ser)
+        live_zero_scale, live_full_scale = read_adc_calibration_with_commands(
+            ser, "GET_ZERO_SCALE_CAL", "GET_FULL_SCALE_CAL"
+        )
         actual_environment = send_command(ser, "GET_ENVIRONMENT")
         actual_serial = send_command(ser, "SERIAL_NUMBER")
 
@@ -762,6 +629,18 @@ def verify_calibration(port, state):
             raise RuntimeError(
                 f"ADC {channel} full scale mismatch: expected {expected}, got {actual}"
             )
+    for label, expected_values, actual_values in (
+        ("live zero scale", state["adc_zero_scale"], live_zero_scale),
+        ("live full scale", state["adc_full_scale"], live_full_scale),
+    ):
+        for channel, (expected, actual) in enumerate(
+            zip(expected_values, actual_values)
+        ):
+            if expected != actual:
+                raise RuntimeError(
+                    f"ADC {channel} {label} mismatch: "
+                    f"expected {expected}, got {actual}"
+                )
 
 
 def backup_device_state(port):
@@ -817,12 +696,18 @@ def patch_binary_serial(binary_path, serial_number):
 
     binary_path = Path(binary_path)
     data = binary_path.read_bytes()
+    marker_count = data.count(SERIAL_MARKER)
+    if marker_count != 1:
+        raise RuntimeError(
+            f"Expected exactly one serial marker in {binary_path}, "
+            f"found {marker_count}."
+        )
     index = data.find(SERIAL_MARKER)
-    if index == -1:
-        raise RuntimeError(f"Serial marker not found in {binary_path}.")
 
     field_start = index
     field_end = field_start + len(SERIAL_MARKER) + SERIAL_FIELD_LENGTH
+    if field_end > len(data):
+        raise RuntimeError(f"Serial field is truncated in {binary_path}.")
     replacement = SERIAL_MARKER + serial_number.encode("ascii")
     replacement = replacement.ljust(field_end - field_start, b"\x00")
     data = data[:field_start] + replacement + data[field_end:]
@@ -831,29 +716,22 @@ def patch_binary_serial(binary_path, serial_number):
 
 def read_binary_serial(binary_path):
     data = Path(binary_path).read_bytes()
-    index = data.find(SERIAL_MARKER)
-    if index == -1:
+    if data.count(SERIAL_MARKER) != 1:
         return None
+    index = data.find(SERIAL_MARKER)
     serial_start = index + len(SERIAL_MARKER)
     serial_end = serial_start + SERIAL_FIELD_LENGTH
-    return data[serial_start:serial_end].rstrip(b"\x00").decode("ascii")
+    if serial_end > len(data):
+        return None
+    try:
+        serial_number = data[serial_start:serial_end].rstrip(b"\x00").decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    return serial_number if SERIAL_PATTERN.fullmatch(serial_number) else None
 
 
 def binary_contains_serial_marker(binary_path):
     return SERIAL_MARKER in Path(binary_path).read_bytes()
-
-
-def save_state(env, state):
-    state_path = get_state_path(env)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2))
-
-
-def load_state(env):
-    state_path = get_state_path(env)
-    if not state_path.exists():
-        raise RuntimeError(f"Upload state file not found: {state_path}")
-    return json.loads(state_path.read_text())
 
 
 def is_no_calibration_upload_serial(serial_number):
@@ -867,94 +745,4 @@ def firmware_hangs_on_noop(ser):
         return True
 
 
-def delete_state(env):
-    state_path = get_state_path(env)
-    if state_path.exists():
-        state_path.unlink()
-
-
-def run_pre_upload(env):
-    port = find_giga_port(env)
-    if port is None:
-        raise RuntimeError("Arduino GIGA not found before upload.")
-
-    try:
-        with operation_timeout(
-            CALIBRATION_DOWNLOAD_TIMEOUT_S, "downloading calibration data"
-        ):
-            state = backup_device_state(port)
-    except CalibrationOperationTimeout as exc:
-        log(f"{exc} Proceeding with firmware upload without calibration backup.")
-        save_state(
-            env,
-            {
-                "skip": True,
-                "skip_reason": "calibration_download_timeout",
-                "source_port": port,
-            },
-        )
-        return
-    state["source_port"] = port
-    if state.get("skip"):
-        log(
-            "Skipping calibration/serial persistence: "
-            f"{state.get('skip_reason')}"
-        )
-        save_state(env, state)
-        return
-
-    backup_path = write_calibration_backup_file(env, state)
-    state["calibration_backup_path"] = str(backup_path)
-
-    log(
-        "Backed up device state "
-        f"(env={state['source_environment']}, serial={state['serial_number']})."
-    )
-
-    if is_m4_project(env):
-        if state["source_environment"] != SUPPORTED_ENVIRONMENT:
-            raise RuntimeError(
-                f"Connected board environment {state['source_environment']} "
-                f"does not match selected PlatformIO environment {SUPPORTED_ENVIRONMENT}."
-            )
-
-    binary_path = get_binary_path(env)
-    if binary_contains_serial_marker(binary_path):
-        patch_binary_serial(binary_path, state["serial_number"])
-        log(f"Patched {binary_path.name} with serial {state['serial_number']}.")
-
-    save_state(env, state)
-
-
-def run_post_upload(env):
-    state = load_state(env)
-    if state.get("skip"):
-        log(
-            "Skipping post-upload calibration/serial verification: "
-            f"{state.get('skip_reason')}"
-        )
-        delete_state(env)
-        return
-
-    port = wait_for_device_ready(
-        env,
-        port=state.get("source_port"),
-        expected_serial_number=state.get("serial_number"),
-    )
-    log(f"Restoring calibration on {port}...")
-    try:
-        with operation_timeout(
-            CALIBRATION_UPLOAD_TIMEOUT_S, "uploading calibration data"
-        ):
-            restore_calibration(port, state)
-        with operation_timeout(
-            CALIBRATION_VERIFY_TIMEOUT_S, "verifying calibration data"
-        ):
-            verify_calibration(port, state)
-    except Exception:
-        backup_path = state.get("calibration_backup_path")
-        if backup_path:
-            log(f"Calibration backup remains saved at {backup_path}.")
-        raise
-    delete_state(env)
     log("Calibration and serial verification passed after upload.")

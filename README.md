@@ -51,20 +51,38 @@ pio run
 
 The `m4/` and `m7/` folders remain normal PlatformIO projects for core-specific development and debugging.
 
+Install the test dependencies and run the hardware-independent suite with:
+
+```sh
+python -m pip install -r tests/requirements.txt
+python -m pytest -m "not hardware"
+```
+
+With DAC channel `i` connected to ADC channel `i`, the complete suite is:
+
+```sh
+python -m pytest
+```
+
+Use `--port=COM8` to override automatic device detection. Firmware uploads run
+the read-only `post_flash_health_checks` automatically; they do not assume
+loopback wiring or change DAC outputs. See `tests/README.md` for test safety and
+markers.
+
 ## Usage
 
-***Firmware docs are still in progress***
+For general GateKeeper usage / theory of operation docs, read the [GateKeeper Docs](https://sp2quantum.web.app/docs/). This README describes the firmware structure itself.
 
 Note for vim users: If you have any issues with linting/LSP with (neo)vim then try running `python3 platformio_tools/update_compile_commands.py` from the firmware root.
 
-**New features of this firmware include:**
+**Features of this firmware include:**
 
 - **Function Registry / user IO handling completely separate from all peripheral logic**
   - This means you can add/modify peripheral logic without regard for how the firmware processes commands. Simply write your logic and register commands with the Function Registry
 - **Precise timings**
-  - Framework to trigger events at a specified frequency, with error <300ns. We use this to communicate with the DAC/ADC at very precise intervals in buffer ramps
+  - Framework to trigger events at a specified frequency, with error ~100ns. We use this to communicate with the DAC/ADC at very precise intervals in buffer ramps
 - **Dual Core**
-  - Utilizes both M4 and M7 cores of the Arduino Giga, which allows parallel data collection and transmission to LabRAD, which saves a *substantial* amount of time during long buffer ramps (~25% faster).
+  - Utilizes both M4 and M7 cores of the Arduino Giga, which allows parallel data collection and transmission to a measurement computer, which saves a *substantial* amount of time during long buffer ramps (~25% faster).
 - **New native buffer ramp options**
   - DAC-led ramp now allows for precise control over DAC settling time
   - Time series buffer ramp allows for spectral analysis of data after collection with LabRAD
@@ -73,7 +91,7 @@ Note for vim users: If you have any issues with linting/LSP with (neo)vim then t
 
 ### Known Issues
 
-- There are currently no known issues! Please let me know if you find a bug.
+- There are currently no known issues! Please file an issue report if you find a bug.
 
 ### Extending Firmware
 
@@ -152,9 +170,9 @@ CALIBRATION_SECTION("DAC", DacCalibrationData, setDacCalibrationDefaults,
                     validateDacCalibration)
 ```
 
-### Precise Timings (Hardware Timer)
+### Precise Timings (Hardware Timers)
 
-Precise timings were achieved by using separate hardware timers for the DAC and ADC and configuring the Arduino Giga to trigger an interrupt service routine (ISR) when a timer's register exceeds a certain value. All timing-related things are handled in `TimingUtil.h`, which mostly contains register configurations to setup the hardware timers properly. TIM1 is used for the DAC and TIM8 is used for the ADC.
+Precise timings are achieved by using separate hardware timers for the DAC and ADC and configuring the Arduino Giga to trigger an interrupt service routine (ISR) when a timer's register exceeds a certain value. All timing-related things are handled in `TimingUtil.h`, which mostly contains register configurations to setup the hardware timers properly. TIM1 is used for the DAC and TIM8 is used for the ADC.
 
 After setting up a timer using TimingUtil (for example, by calling `setupTimersTimeSeries(dac_period_us, adc_period_us)`), `TimingUtil::dacFlag` and `TimingUtil::adcFlag` are set to true constantly after a given period. What's expected is a loop to constantly check if one of these flags is `true`, execute something, and set that flag to false.
 
@@ -179,14 +197,26 @@ This firmware utilizes both the M4 and M7 cores of the Arduino Giga R1. By defau
 
 The purpose of using a dual-core approach is to separate USB host communication from peripheral timing work. The M4 owns USB CDC and forwards host commands through shared memory. The M7 boots the M4, owns the DAC/ADC hardware, and executes the peripheral workload. This keeps USB/serial handling away from timing-critical SPI execution.
 
+The Gatekeeper shield's data LED is driven by the M4 because that core owns the
+USB CDC endpoints. A completed, nonempty USB transmit or receive keeps the LED
+on for at least 30 ms so individual packets are visible. Continuous traffic
+keeps it illuminated. The indication is generated from USB endpoint callbacks,
+not from command execution or shared-memory traffic, so queued or dropped host
+responses do not create false activity.
+
 If you Google the docs for how to implement dual-core communications between the M4 and M7 cores, it tells you to use RPC. **We do not do this!** RPC is slow for our purposes and completely screws up our precise timings for the same reason why Serial messes them up. Instead, we manually initialize the M4 core ourselves (instead of with RPC) and use a circular shared memory buffer that both the M4 and M7 have access to. We initialize the M4 core ourselves (instead of with `RPC.begin()`).
 
-We have comms pipelines for char arrays (cstrings), float arrays, and `VoltagePacket` arrays (defined below). By "comm pipeline", I mean a one-direction transfer of data of a particular type. For instance, we have *separate* circular buffers for floats going from M4 to M7 and floats going from M7 to M4. Each circular buffer works like this:
+Shared memory contains a byte-stream command buffer from M4 to M7 and separate
+text, float, and voltage response buffers from M7 to M4. Each circular buffer
+works like this:
 
 ![Multiprocessing diagram](docs/images/data_transfer.png)
-This is an example for how ADC voltages are collected and transmitted to LabRAD mid ramp. There's another identical buffer for data going the other direction --from the M7 to the M4.
+This diagram shows how ADC voltages are collected and transmitted to the host
+during a ramp.
 
-A `VoltagePacket` is simply a float that is transmitted to LabRAD over serial as four bytes, most significant bit first. This is significantly faster than printing to serial the voltage float converted to a char array, which is why we use this in buffer ramps. Technically, this is one extra byte than in the old firmware, which sent raw DAC data and had LabRAD calculate the voltage. Since we have async data transfer now, we don't need to worry about this extra byte --the added simplicity is worth it.
+Voltage samples are converted to 32-bit IEEE-754 floats and transmitted over
+USB in little-endian byte order. This is significantly faster than formatting
+each voltage as text, so buffer ramps use this binary stream.
 
 ### Buffer Ramps
 
@@ -214,14 +244,15 @@ that scans them round-robin, so each channel only produces a fresh sample
 every `S` microseconds. `n` below is the total number of selected ADC
 channels and `D` is the number of DAC channels.
 
-All buffers were calibrated against hardware on 2026-07-03 by sweeping
-`_SUDO` ramps until the SPI/conversion watchdogs tripped or loopback data
-contained stale (bit-identical) samples; raw data and fits are in
-`test_outputs/timing_calibration_20260703/`.
+The timing constants were calibrated against hardware on 2026-07-03 by
+sweeping `_SUDO` ramps until the SPI/conversion watchdogs tripped or loopback
+data contained stale (bit-identical) samples. The DAC-led distinct-averaging
+rule combines those measured conversion, register-read, and latch margins.
+Raw data and fits are in `test_outputs/timing_calibration_20260703/`.
 
 | Command | Checked parameter | Minimum |
 | --- | --- | --- |
-| `DAC_LED_BUFFER_RAMP` (1D and 2D) | `dac_interval_us` | `max(settling + S + 12, S + 15*(n*numAdcAverages) + 15)` |
+| `DAC_LED_BUFFER_RAMP` (1D and 2D) | `dac_interval_us` | `settling + numAdcAverages*S + 15*n + 27` |
 | `DAC_LED_BUFFER_RAMP` (1D and 2D) | `dac_settling_time_us` | `20`; must also be less than `dac_interval_us` |
 | `TIME_SERIES_BUFFER_RAMP` | `adc_interval_us` | `max(1D table floor, ceil(S) + 15)` |
 | `2D_TIME_SERIES_BUFFER_RAMP` | `adc_interval_us` | `max(mode table floor, ceil(S) + 15)` |
@@ -241,10 +272,13 @@ Why each rule looks the way it does:
   conversion time from 82us to 5.2ms, so the required margin does not grow
   with `S`). The per-mode table floors below still apply at fast conversion
   settings.
-- **DAC-led**: each cycle is LDAC latch, settle, convert, then read out all
-  channels before the next cycle; register reads cost about 15 us each and
-  `numAdcAverages` multiplies the read count. Both terms of the `max()` were
-  measured independently (settling swept 20-300, averages swept 1-4).
+- **DAC-led**: each cycle is LDAC latch, settle, then collect
+  `numAdcAverages` distinct ADC conversions while the DAC point remains fixed.
+  Each selected channel is read once per conversion round and the resulting
+  samples are averaged into one output frame. Register reads cost about 15 us
+  each; the final `+27 us` combines readout and latch margin. For more than one
+  average, one round of ADC register reads must also fit inside the selected
+  ADC-board conversion sum so continuous-conversion results cannot be skipped.
 - **AWG_WITH_ADC**: one conversion per DAC step plus readout and per-channel
   DAC writes.
 
