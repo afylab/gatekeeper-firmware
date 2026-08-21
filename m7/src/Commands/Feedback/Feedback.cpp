@@ -32,11 +32,6 @@ namespace {
     }
 
     // =========================== how this works ===========================
-    // Setup: the preamp output is  v = G * (A - B), where A is the external
-    // disturbance (function generator) and B is our DAC output. Driving v to
-    // `target_voltage` means making B reproduce A. G is the preamp gain; it
-    // multiplies every loop gain below.
-    //
     // Layer 1 -- incremental PI. Each sample the DAC output STEPS by
     //     k_i * error + k_p * (error - previous error).
     // Because the step (not the output) is proportional to the error, this
@@ -112,11 +107,20 @@ namespace {
 
     // Telemetry for host-side collection (data = da.begin_feedback()): the
     // first kTelemFrames conversions each send one binary voltage frame of
-    // [adc_voltage, dac_output] to the gateway, which forwards it as
-    // 2 x float32 (little-endian) on USB. After kTelemFrames frames the
-    // control loop keeps running but nothing more is streamed. The host
-    // must read kTelemFrames * 2 * 4 bytes.
+    // [adc_voltage, dac_output, monitor_voltage] to the gateway, which
+    // forwards it as 3 x float32 (little-endian) on USB. After kTelemFrames
+    // frames the control loop keeps running but nothing more is streamed.
+    // The host must read kTelemFrames * 3 * 4 bytes.
     constexpr uint32_t kTelemFrames = 100000;
+
+    // Second ADC channel streamed alongside the loop, purely as a monitor
+    // (it never feeds the controller). It lives on the SECOND ADC board,
+    // which converts independently of board 0, so the control loop keeps
+    // its full one-conversion-per-sample rate. The shared sync pulse each
+    // iteration restarts both boards together; the monitor's data register
+    // is read whenever channel 0's conversion completes, so at equal
+    // conversion times it is at most one conversion stale.
+    constexpr int kMonitorChannel = 4;
 
     // The LAST kArrayReadings ADC readings (a rolling buffer, so the most
     // recent ~0.25 s at 82 us) are printed when the run stops as a
@@ -153,8 +157,15 @@ namespace {
         if (!timingResult.isSuccess()) {
             return timingResult;
         }
+        timingResult =
+            ADCController::setConversionTime(kMonitorChannel,
+                                             conversion_time_us);
+        if (!timingResult.isSuccess()) {
+            return timingResult;
+        }
 
         ADCController::startContinuousConversion(0);
+        ADCController::startContinuousConversion(kMonitorChannel);
         ADCController::unsetRDYFN(0);
 
         adcSampleCount = 0;
@@ -218,9 +229,16 @@ namespace {
                 __WFE();
                 continue;
             }
+
             lastCount += delta;
 
+            FastGpio::digitalWrite(adc_sync, LOW);
+            delayMicroseconds(20);
+            FastGpio::digitalWrite(adc_sync, HIGH);
+
             const double voltage = ADCController::getVoltageData(0);
+            const double monitorVoltage =
+                ADCController::getVoltageData(kMonitorChannel);
             const double error = voltage - target_voltage;
 
             // rolling capture: always holds the last kArrayReadings readings
@@ -436,19 +454,27 @@ namespace {
                 refMean = 0.0;
                 armed = false;
                 samplesSinceCross = 0;
-                static const char kLatchMsg[] =
-                    "FEEDBACK: rail latch detected (DAC pinned while the "
-                    "error kept pushing into the rail) - controller reset. "
-                    "Check preamp/ADC input range.";
-                sendTextToGateway(kLatchMsg, sizeof(kLatchMsg));
+                // Only send the warning once binary telemetry has finished
+                // streaming: the gateway puts text and voltage frames on the
+                // same USB stream, so text sent mid-stream would be parsed by
+                // the host as float32 garbage. During streaming the latch is
+                // still counted and reported in the end-of-run summary.
+                if (telemFramesSent >= kTelemFrames) {
+                    static const char kLatchMsg[] =
+                        "FEEDBACK: rail latch detected (DAC pinned while the "
+                        "error kept pushing into the rail) - controller reset. "
+                        "Check preamp/ADC input range.";
+                    sendTextToGateway(kLatchMsg, sizeof(kLatchMsg));
+                }
             }
 
             // sends the first kTelemFrames points to the gateway so that
             // when the host calls da.begin_feedback(params) it receives
-            // kTelemFrames frames of [voltage (adc reading), dacOutput]
+            // kTelemFrames frames of
+            // [voltage (adc reading), dacOutput, monitorVoltage (ch 1)]
             if (telemFramesSent < kTelemFrames) {
-                const double frame[2] = {voltage, dacOutput};
-                if (sendVoltageFrameToGateway(frame, 2)) {
+                const double frame[3] = {voltage, dacOutput, monitorVoltage};
+                if (sendVoltageFrameToGateway(frame, 3)) {
                     telemFramesSent++;
                 }
             }
@@ -457,6 +483,7 @@ namespace {
         FastGpio::digitalWrite(adc_sync, LOW);
         detachInterrupt(digitalPinToInterrupt(drdy[0]));
         ADCController::idleMode(0);
+        ADCController::idleMode(kMonitorChannel);
         clearWorkerStopRequest();
 
         // ---- print the last captured ADC readings as a copy/pastable
